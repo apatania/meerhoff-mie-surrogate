@@ -3,7 +3,13 @@ import numpy as np
 import torch
 
 from mie_surrogate.model import MieSurrogateNet
-from mie_surrogate.physics import encode_inputs, lognormal_geometry, reconstruct_gsf
+from mie_surrogate.physics import (
+    N_GAUSS_ANG,
+    build_gsf_quadrature,
+    encode_inputs,
+    f_elements_to_gsf,
+    lognormal_geometry,
+)
 
 def export_mie_sc(
     out_path: str | Path,
@@ -17,9 +23,8 @@ def export_mie_sc(
     tol: float = 1e-10,
 ) -> int:
     """Write a Meerhoff Mie v3.0 compatible 'mie_sc' ASCII file for sample `idx`."""
-    gsf = pred["gsf"][idx]  # (6, L_MAX + 1)
+    gsf = pred["gsf"][idx]
 
-    # Dynamically trim trailing rows where all 6 GSF coefficients fall below tolerance
     active_l = np.where(np.max(np.abs(gsf), axis=0) > tol)[0]
     l_max = int(active_l[-1]) if len(active_l) > 0 else 1
 
@@ -56,16 +61,13 @@ class MeerhoffSurrogate:
     def __init__(self, checkpoint_path: str | Path, device: str = "cpu"):
         self.device = torch.device(device)
         ckpt = torch.load(checkpoint_path, map_location=self.device, weights_only=False)
-
-        self.pca_mean = ckpt["pca_mean"]              # (D,)
-        self.pca_components = ckpt["pca_components"]  # (n_pca, D)
-        self.pca_std = ckpt["pca_std"]                # (n_pca,)
+        n_ang = ckpt.get("n_ang", N_GAUSS_ANG)
+        self.quad = build_gsf_quadrature(n_ang)
 
         self.model = MieSurrogateNet(
-            n_pca=len(self.pca_std),
+            n_ang=n_ang,
             hidden_dim=ckpt.get("hidden_dim", 384),
         ).to(self.device)
-
         self.model.load_state_dict(ckpt["model_state"])
         self.model.eval()
 
@@ -85,19 +87,17 @@ class MeerhoffSurrogate:
         xeff = 2.0 * np.pi * reff / wavelength
         x_in = torch.from_numpy(encode_inputs(xeff, veff, nr, ni)).to(self.device)
 
-        scalars, pca_norm = self.model(x_in)
+        scalars, ang = self.model(x_in)
         scalars = scalars.cpu().numpy()
-        pca_weights = pca_norm.cpu().numpy() * self.pca_std
+        ang = ang.cpu().numpy().astype(np.float64)
 
-        gsf_flat = pca_weights @ self.pca_components + self.pca_mean
-        gsf = reconstruct_gsf(gsf_flat)
+        f11 = 10.0 ** ang[:, 0, :]
+        dolp = np.clip(ang[:, 1, :], -1.0, 1.0)
+        f12 = -dolp * f11
+        f33 = np.clip(ang[:, 2, :], -1.0, 1.0) * f11
+        f34 = np.clip(ang[:, 3, :], -1.0, 1.0) * f11
 
-        # Zero out unphysical high-l PCA noise beyond the Wiscombe Mie series bound
-        l_idx = np.arange(gsf.shape[2])[None, :]
-        l_phys_max = np.ceil(2.4 * xeff * (1.0 + 3.0 * np.sqrt(veff)) + 25.0)[:, None]
-        gsf = np.where(l_idx[:, None, :] <= l_phys_max[:, :, None], gsf, 0.0)
-
-        
+        gsf = f_elements_to_gsf(f11, f12, f33, f34, self.quad)
 
         q_ext = scalars[:, 0]
         q_sca = np.minimum(scalars[:, 1], q_ext)
@@ -116,16 +116,16 @@ class MeerhoffSurrogate:
             "V": volume,
             "gsf": gsf,
         }
+
     def save_mie_sc(
-            self,
-            out_path: str | Path,
-            wavelength: float,
-            reff: float,
-            veff: float,
-            nr: float,
-            ni: float,
-            tol: float = 1e-10,
-        ) -> int:
-            """Predict optical properties for a single ensemble and write a 'mie_sc' file."""
-            pred = self.predict(wavelength, reff, veff, nr, ni)
-            return export_mie_sc(out_path, wavelength, reff, veff, nr, ni, pred, idx=0, tol=tol)
+        self,
+        out_path: str | Path,
+        wavelength: float,
+        reff: float,
+        veff: float,
+        nr: float,
+        ni: float,
+        tol: float = 1e-10,
+    ) -> int:
+        pred = self.predict(wavelength, reff, veff, nr, ni)
+        return export_mie_sc(out_path, wavelength, reff, veff, nr, ni, pred, idx=0, tol=tol)
