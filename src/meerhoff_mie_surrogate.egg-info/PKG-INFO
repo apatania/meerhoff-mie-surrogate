@@ -1,0 +1,11 @@
+Metadata-Version: 2.4
+Name: meerhoff-mie-surrogate
+Version: 0.1.0
+Summary: Neural surrogate model for Meerhoff Mie GSF scattering matrices
+Requires-Python: >=3.10
+Description-Content-Type: text/markdown
+Requires-Dist: numpy>=1.26
+Requires-Dist: scipy>=1.11
+Requires-Dist: torch>=2.2
+Requires-Dist: scikit-learn>=1.4
+Requires-Dist: tqdm>=4.66
